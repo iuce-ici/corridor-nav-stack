@@ -36,15 +36,26 @@
 // to the walls and to obstacles: a steered wheel swings out near a wall just
 // as near an obstacle.
 //
-// Obstacles. ObstacleTrack.x is the NEAREST FACE, not the centre (unlike
-// Obstacle.x from extraction, which is the box centre). Two corrections are
-// applied before inflation, both measured in 3d-1 on the 3c bags:
+// Drivable space (3d-3). /drivable from free_space says which cells the
+// LiDAR has verified as floor with nothing on it. Every other cell, unknown
+// or occupied, and everything outside that grid, is treated exactly like an
+// obstacle: a cell whose centre lies within tight_radius of a non-drivable
+// cell's square is 100, within loose_radius 99. Unseen is not free, and it
+// gets the same margin as an obstacle that was seen. Outside the grid ahead
+// (beyond x_max) and to the sides (beyond y_half) counts as non-drivable.
+// Behind the grid (x < 0, behind the rear axle) does not: the vehicle's own
+// body stands there, which is free by definition, and a forward-only planner
+// never goes there. Counting it would make the first metre of every grid
+// lethal and leave no path out of the start cell. This replaces the fixed
+// shadow of 3d-1, where every track extended from its near face to the end
+// of the grid: what lies behind an obstacle is now unknown until the LiDAR
+// has seen it, and free once it has.
 //
-//   Depth is unobservable. The reported length is only what was visible: in
-//   single_left it stayed at 0.07 to 0.16 m at every range against a true
-//   1.2 m, and even a visible side face never shows the back. So the obstacle
-//   is taken to extend from its near face to the end of the grid: a shadow.
-//   Unseen is not free.
+// Obstacles. ObstacleTrack.x is the NEAREST FACE, not the centre (unlike
+// Obstacle.x from extraction, which is the box centre). A track covers its
+// near face to the near face plus its reported length; depth beyond what was
+// seen is left to the drivable map. One correction is applied before
+// inflation, measured in 3d-1 on the 3c bags:
 //
 //   Width is short. A true edge falls between beams. Measured per edge: an
 //   edge-on corner lost 0.96 to 0.98 of one azimuth step every scan, and an
@@ -59,14 +70,14 @@
 //
 // The grid ticks on /obstacle_tracks, which arrives once per scan whenever
 // the tracker has a pose, with an empty array when nothing is tracked.
-// Tracks and geometry come from the same scan and carry its stamp, so they
-// are paired by exact stamp. The two topics have no ordering guarantee: in
-// 3d-2 the tracks of a scan reached this node before that scan's geometry on
-// about 3 % of scans, and the grid was then built from the previous scan's
-// geometry, which once published a grid on a scan whose geometry was
-// invalid (criterion P8). So tracks that arrive first are held until their
-// geometry arrives; tracks whose geometry has not come within hold_timeout
-// are dropped, and nothing is published for them.
+// Tracks, geometry and drivable space come from the same scan and carry its
+// stamp, so they are paired by exact stamp. The topics have no ordering
+// guarantee: in 3d-2 the tracks of a scan reached this node before that
+// scan's geometry on about 3 % of scans, and the grid was then built from the
+// previous scan's geometry, which once published a grid on a scan whose
+// geometry was invalid (criterion P8). So tracks are held until both their
+// geometry and their drivable grid have arrived; tracks still missing either
+// after hold_timeout are dropped, and nothing is published for them.
 
 #include <rclcpp/rclcpp.hpp>
 #include <nav_msgs/msg/occupancy_grid.hpp>
@@ -102,11 +113,34 @@ public:
     nx_ = static_cast<int>(std::lround(x_max_ / resolution_)) + 1;
     ny_ = 2 * static_cast<int>(std::lround(y_half_ / resolution_)) + 1;
 
+    // Inflation kernel for non-drivable cells: the grid offsets (di, dj) whose
+    // cell centre lies within loose_radius of the square of the cell at that
+    // offset, and the value they get. Offsets are whole cells, so the
+    // distances are the same for every cell and are computed once.
+    const double h = 0.5 * resolution_;
+    reach_ = static_cast<int>(std::ceil((loose_radius_ + h) / resolution_));
+    for (int di = -reach_; di <= reach_; ++di) {
+      for (int dj = -reach_; dj <= reach_; ++dj) {
+        const double dx = std::max(0.0, std::abs(di) * resolution_ - h);
+        const double dy = std::max(0.0, std::abs(dj) * resolution_ - h);
+        const double d = std::hypot(dx, dy);
+        if (d <= tight_radius_) {
+          kernel_.push_back({di, dj, 100});
+        } else if (d <= loose_radius_) {
+          kernel_.push_back({di, dj, 99});
+        }
+      }
+    }
+
     pub_ = create_publisher<nav_msgs::msg::OccupancyGrid>("/cost_grid", 10);
 
     geo_sub_ = create_subscription<corridor_msgs::msg::CorridorGeometry>(
       "/corridor_geometry", rclcpp::SensorDataQoS(),
       std::bind(&CostGridNode::on_geometry, this, std::placeholders::_1));
+
+    drv_sub_ = create_subscription<nav_msgs::msg::OccupancyGrid>(
+      "/drivable", rclcpp::SensorDataQoS(),
+      std::bind(&CostGridNode::on_drivable, this, std::placeholders::_1));
 
     // Best effort subscription: compatible with a reliable or a best effort
     // publisher, so it does not depend on how the tracker declared its QoS.
@@ -116,7 +150,8 @@ public:
 
     RCLCPP_INFO(get_logger(),
       "cost_grid up: %d by %d cells at %.2f m, x 0 to %.1f, y +-%.1f, "
-      "tight %.2f m, loose %.2f m, lateral pad %.2f m, lateral cost max %ld",
+      "tight %.2f m, loose %.2f m, lateral pad %.2f m, lateral cost max %ld, "
+      "non-drivable cells inflated like obstacles, no shadow",
       nx_, ny_, resolution_, x_max_, y_half_, tight_radius_, loose_radius_,
       lateral_pad_, lateral_cost_max_);
   }
@@ -132,13 +167,28 @@ private:
     const int64_t s = stamp_ns(msg->header.stamp);
     geo_[s] = msg;
     while (geo_.size() > 40) { geo_.erase(geo_.begin()); }   // 2 s at 20 Hz
-    // Tracks of this scan that arrived before its geometry.
+    try_held(s);
+  }
+
+  void on_drivable(const nav_msgs::msg::OccupancyGrid::SharedPtr msg)
+  {
+    const int64_t s = stamp_ns(msg->header.stamp);
+    drv_[s] = msg;
+    while (drv_.size() > 40) { drv_.erase(drv_.begin()); }
+    try_held(s);
+  }
+
+  // Tracks of scan s that arrived before its geometry or its drivable grid.
+  void try_held(int64_t s)
+  {
     const auto it = held_.find(s);
-    if (it != held_.end()) {
-      const auto tracks = it->second;
-      held_.erase(it);
-      build(tracks, *msg);
-    }
+    if (it == held_.end()) { return; }
+    const auto g = geo_.find(s);
+    const auto d = drv_.find(s);
+    if (g == geo_.end() || d == drv_.end()) { return; }
+    const auto tracks = it->second;
+    held_.erase(it);
+    build(tracks, *g->second, *d->second);
   }
 
   void on_tracks(const corridor_msgs::msg::ObstacleTrackArray::SharedPtr msg)
@@ -153,17 +203,29 @@ private:
     }
 
     const auto g = geo_.find(s);
-    if (g == geo_.end()) {
+    const auto d = drv_.find(s);
+    if (g == geo_.end() || d == drv_.end()) {
       held_[s] = msg;
       ++held_count_;
       return;
     }
-    build(msg, *g->second);
+    build(msg, *g->second, *d->second);
   }
 
   void build(const corridor_msgs::msg::ObstacleTrackArray::SharedPtr & msg,
-             const corridor_msgs::msg::CorridorGeometry & geo)
+             const corridor_msgs::msg::CorridorGeometry & geo,
+             const nav_msgs::msg::OccupancyGrid & drv)
   {
+    if (drv.info.width != static_cast<uint32_t>(nx_) ||
+        drv.info.height != static_cast<uint32_t>(ny_) ||
+        std::abs(drv.info.resolution - resolution_) > 1e-6)
+    {
+      ++silent_layout_;
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+        "drivable grid is %u by %u at %.3f m, not the cost grid layout: not publishing",
+        drv.info.width, drv.info.height, drv.info.resolution);
+      return;
+    }
     if (!geo.valid) {
       ++silent_invalid_;
       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
@@ -191,14 +253,35 @@ private:
       return;
     }
 
-    // Each obstacle as a padded, shadowed region: x from the near face to
-    // infinity, y across the measured width plus the pad on each side.
-    struct Region { double x0, y_lo, y_hi; };
+    // Each obstacle as a padded region: x from the near face to the near face
+    // plus the reported length, y across the measured width plus the pad on
+    // each side.
+    struct Region { double x0, x1, y_lo, y_hi; };
     std::vector<Region> regions;
     regions.reserve(msg->tracks.size());
     for (const auto & t : msg->tracks) {
       const double half = 0.5 * t.width + lateral_pad_;
-      regions.push_back({t.x, t.y - half, t.y + half});
+      regions.push_back({t.x, t.x + std::max(0.0, t.length), t.y - half, t.y + half});
+    }
+
+    // Inflation from non-drivable cells. Sources include a band of `reach_`
+    // cells outside the grid ahead and to the sides, all non-drivable: what
+    // the drivable grid does not cover is not known to be free. Not behind:
+    // see the header.
+    std::vector<int8_t> infl(static_cast<size_t>(nx_) * static_cast<size_t>(ny_), 0);
+    for (int j = -reach_; j < ny_ + reach_; ++j) {
+      for (int i = 0; i < nx_ + reach_; ++i) {
+        const bool inside = i >= 0 && i < nx_ && j >= 0 && j < ny_;
+        if (inside && drv.data[static_cast<size_t>(j) * static_cast<size_t>(nx_) +
+                               static_cast<size_t>(i)] == 0) { continue; }
+        for (const Kernel & k : kernel_) {
+          const int ii = i + k.di, jj = j + k.dj;
+          if (ii < 0 || ii >= nx_ || jj < 0 || jj >= ny_) { continue; }
+          int8_t & v = infl[static_cast<size_t>(jj) * static_cast<size_t>(nx_) +
+                            static_cast<size_t>(ii)];
+          v = std::max(v, k.value);
+        }
+      }
     }
 
     nav_msgs::msg::OccupancyGrid grid;
@@ -234,10 +317,12 @@ private:
           value = static_cast<int>(std::lround(cost_scale * r * r));
         }
 
-        // Obstacles only ever raise a cell, never lower it.
+        // Non-drivable space and obstacles only ever raise a cell.
+        value = std::max(value, static_cast<int>(
+          infl[static_cast<size_t>(j) * static_cast<size_t>(nx_) + static_cast<size_t>(i)]));
         for (const Region & g : regions) {
           if (value == 100) { break; }
-          const double dx = std::max(0.0, g.x0 - x);
+          const double dx = std::max({0.0, g.x0 - x, x - g.x1});
           const double dy = std::max({0.0, g.y_lo - y, y - g.y_hi});
           const double dist = std::hypot(dx, dy);
           if (dist <= tight_radius_) {
@@ -266,18 +351,26 @@ private:
       };
       RCLCPP_INFO(get_logger(),
         "build time over %zu grids: median %.3f ms, p99 %.3f ms, max %.3f ms; "
-        "tracks held for their geometry %zu, dropped %zu; scans silent on invalid geometry %zu",
-        s.size(), at(0.5), at(0.99), s.back(), held_count_, dropped_, silent_invalid_);
+        "tracks held for their geometry or drivable grid %zu, dropped %zu; "
+        "scans silent on invalid geometry %zu, on a wrong drivable layout %zu",
+        s.size(), at(0.5), at(0.99), s.back(), held_count_, dropped_, silent_invalid_,
+        silent_layout_);
     }
   }
 
   rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr pub_;
   rclcpp::Subscription<corridor_msgs::msg::CorridorGeometry>::SharedPtr geo_sub_;
   rclcpp::Subscription<corridor_msgs::msg::ObstacleTrackArray>::SharedPtr trk_sub_;
+  rclcpp::Subscription<nav_msgs::msg::OccupancyGrid>::SharedPtr drv_sub_;
 
   std::map<int64_t, corridor_msgs::msg::CorridorGeometry::SharedPtr> geo_;     // by stamp
   std::map<int64_t, corridor_msgs::msg::ObstacleTrackArray::SharedPtr> held_; // by stamp
-  size_t held_count_ = 0, dropped_ = 0, silent_invalid_ = 0;
+  std::map<int64_t, nav_msgs::msg::OccupancyGrid::SharedPtr> drv_;            // by stamp
+  size_t held_count_ = 0, dropped_ = 0, silent_invalid_ = 0, silent_layout_ = 0;
+
+  struct Kernel { int di, dj; int8_t value; };
+  std::vector<Kernel> kernel_;
+  int reach_ = 0;
 
   double resolution_, x_max_, y_half_, tight_radius_, loose_radius_;
   double lateral_pad_, hold_timeout_;

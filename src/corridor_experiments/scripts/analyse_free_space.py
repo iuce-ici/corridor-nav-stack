@@ -25,8 +25,8 @@ not read from the node: sensor at base_link (4.2, 0, 1.0), pitched 0.20944 rad
 nose down; voxel 0.25 m, 0 to 4.5 m, lateral window +-3.75 m (15 voxels each side); floor below
 0.15 m; a pass ends 0.25 m before its return; missing returns ignored; body
 from x -1.0 to 4.0, half width 0.9 m, its footprint free by definition; zone a
-band beside the body (x -1.0 to 4.0, |y| up to 1.5 m) plus a half ellipse
-centred on the middle of the front bumper, 5 m ahead by 1.5 m to each side,
+band beside the body (x -1.0 to 4.0, |y| up to 2.0 m) plus a half ellipse
+centred on the middle of the front bumper, 5 m ahead by 2.0 m to each side,
 in the vehicle frame, switched off for good once the path length over the
 poses used reaches 10 m.
 
@@ -53,7 +53,7 @@ PITCH = 0.20944
 VOX, Z_MAX, HW = 0.25, 4.5, 3.75
 FLOOR_Z, MARGIN = 0.15, 0.25
 BEHIND, AHEAD = 20.0, 40.0
-ZONE, ZONE_LAT, REAR, BUMPER, BODY_HW = 5.0, 1.5, -1.0, 4.0, 0.9
+ZONE, ZONE_LAT, REAR, BUMPER, BODY_HW = 5.0, 2.0, -1.0, 4.0, 0.9
 ZONE_OFF = 10.0          # metres travelled from rest
 
 

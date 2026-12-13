@@ -111,7 +111,10 @@ public:
     behind_ = declare_parameter("map_behind", 20.0);
     ahead_ = declare_parameter("map_ahead", 40.0);
     zone_ = declare_parameter("zone", 5.0);                 // half ellipse, forward semi-axis
-    zone_lat_ = declare_parameter("zone_lateral", 1.5);     // band and half ellipse, lateral
+    // Band and half ellipse, lateral. 2.0 m: under the cost grid's 1.3 m loose
+    // radius, with one voxel of erosion and half a cell of inflation from each
+    // cell's square, a narrower zone leaves no path out of the start cell.
+    zone_lat_ = declare_parameter("zone_lateral", 2.0);
     zone_off_after_ = declare_parameter("zone_off_after", 10.0);   // metres from rest
     body_hw_ = declare_parameter("body_half_width", 0.9);
     rear_ = declare_parameter("rear", -1.0);       // rear face, base_link x
