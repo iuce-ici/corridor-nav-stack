@@ -30,14 +30,25 @@
 // `bumper`, |y| up to `body_half_width`) is free by definition and always
 // published drivable.
 //
-// Proximity zone: a half ellipse ahead of the vehicle, in the vehicle frame,
+// Proximity zone, in the vehicle frame: a band beside the body (base_link x
+// from `rear` to `bumper`, |y| up to `zone_lateral`) and a half ellipse ahead,
 // centred on the middle of the front bumper, semi-axes `zone` forward and
 // `zone_lateral` to each side. Its floor is taken as verified by the vehicle's
-// other safety sensors, but only while the LiDAR has no occupied voxel (any
-// height) whose centre lies inside it. It lets the vehicle start: the floor
-// just ahead of the bumper can never be seen by this sensor from where the
-// vehicle stands. It looks only ahead and only at the vehicle's immediate
-// vicinity, so it does not depend on the tunnel's width.
+// proximity sensors, which clear the vehicle to start; the LiDAR gets no veto
+// over it, because at rest it cannot verify that space: the floor beside the
+// body and just ahead of the bumper is out of its view, and an obstacle can
+// fall between its layers until scans have piled up while moving. A voxel the
+// LiDAR does see as occupied still makes its own column occupied, zone or
+// not. The zone covers only the vehicle's immediate vicinity, so it does not
+// depend on the tunnel's width.
+//
+// The proximity sensors only clear the vehicle to start. Once the vehicle
+// has travelled `zone_off_after` metres from rest (path length summed over
+// the EKF poses used), the zone is never granted again, and drivable space
+// comes from the LiDAR alone, whether or not the vehicle later stops. The
+// default 10 m is where the rear of the vehicle has passed the tip of the
+// zone granted at rest (1 m rear overhang + 4 m to the bumper + 5 m ellipse),
+// so everything the zone covered at rest has since been seen or driven over.
 //
 // Output, /drivable (nav_msgs/OccupancyGrid, base_link, stamp of the scan),
 // laid out exactly as /cost_grid: 0 drivable, 50 unknown, 100 occupied.
@@ -49,7 +60,8 @@
 // orientation.x = 1 when the proximity zone was granted, else 0, and
 // orientation.y = how many scans the node has inserted so far, this one
 // included (1 for the first), so a checker can tell whether its recording
-// holds every scan the map was built from. And
+// holds every scan the map was built from, and orientation.z = the path
+// length travelled from rest, in metres, this scan included. And
 // /free_space/mount (std_msgs/Float64MultiArray): the sensor to base_link
 // rotation (row major, 9 values) and translation (3) this node used, as TF
 // delivered them. Nothing in the pipeline reads either.
@@ -99,7 +111,8 @@ public:
     behind_ = declare_parameter("map_behind", 20.0);
     ahead_ = declare_parameter("map_ahead", 40.0);
     zone_ = declare_parameter("zone", 5.0);                 // half ellipse, forward semi-axis
-    zone_lat_ = declare_parameter("zone_lateral", 1.5);     // half ellipse, lateral semi-axis
+    zone_lat_ = declare_parameter("zone_lateral", 1.5);     // band and half ellipse, lateral
+    zone_off_after_ = declare_parameter("zone_off_after", 10.0);   // metres from rest
     body_hw_ = declare_parameter("body_half_width", 0.9);
     rear_ = declare_parameter("rear", -1.0);       // rear face, base_link x
     bumper_ = declare_parameter("bumper", 4.0);    // front face, base_link x
@@ -144,9 +157,10 @@ public:
     RCLCPP_INFO(get_logger(),
       "free_space up: voxel %.2f m to %.1f m high, map %.0f m behind to %.0f m ahead, "
       "+-%.2f m, floor below %.2f m, pass margin %.2f m, proximity zone half ellipse "
-      "%.1f m ahead by %.1f m each side, footprint free, one voxel erosion, "
-      "missing returns ignored",
-      vox_, z_max_, behind_, ahead_, half_width_, floor_z_, pass_margin_, zone_, zone_lat_);
+      "%.1f m ahead by %.1f m each side plus a band beside the body, no LiDAR veto, off "
+      "after %.1f m travelled, footprint free, one voxel erosion, missing returns ignored",
+      vox_, z_max_, behind_, ahead_, half_width_, floor_z_, pass_margin_, zone_, zone_lat_,
+      zone_off_after_);
   }
 
 private:
@@ -232,9 +246,11 @@ private:
     return 0;
   }
 
-  // Base_link point inside the proximity half ellipse (boundary included).
+  // Base_link point inside the proximity zone (boundaries included): the band
+  // beside the body or the half ellipse ahead.
   bool in_zone(double xb, double yb) const
   {
+    if (xb >= rear_ && xb <= bumper_ && std::abs(yb) <= zone_lat_) { return true; }
     if (xb < bumper_) { return false; }
     const double u = (xb - bumper_) / zone_;
     const double v = yb / zone_lat_;
@@ -312,26 +328,27 @@ private:
     }
     for (const long k : occ) { vox_flags_[k] |= OCC; }
 
-    // Proximity zone: granted only while no occupied voxel, at any height,
-    // has its centre inside the half ellipse.
-    bool zone_ok = true;
-    const double ecx = P.x + c * bumper_;                 // ellipse centre, world x
-    const double reach = std::max(zone_, zone_lat_);
-    for (int64_t g = gxi(ecx - reach); g <= gxi(ecx + reach) && zone_ok; ++g) {
-      const int sl = slot_of(g);
-      if (slot_tag_[sl] != g) { continue; }
-      const double dx = (static_cast<double>(g) + 0.5) * vox_ - P.x;
-      for (int j = 0; j < ny_ && zone_ok; ++j) {
-        const double dy = -half_width_ + (j + 0.5) * vox_ - P.y;
-        const double xb = c * dx + s * dy;
-        const double yb = -s * dx + c * dy;
-        if (!in_zone(xb, yb)) { continue; }
-        const long base = (static_cast<long>(sl) * ny_ + j) * nz_;
-        for (int k = 0; k < nz_; ++k) {
-          if (vox_flags_[base + k] & OCC) { zone_ok = false; break; }
-        }
-      }
+    // Distance travelled from rest, over the poses of the scans inserted.
+    if (scans_ > 0) {
+      travelled_ += std::hypot(P.x - last_x_, P.y - last_y_);
     }
+    last_x_ = P.x;
+    last_y_ = P.y;
+    const bool zone_active = travelled_ < zone_off_after_;
+    if (!zone_active && !zone_off_logged_) {
+      zone_off_logged_ = true;
+      RCLCPP_INFO(get_logger(),
+        "proximity zone switched off: %.2f m travelled from rest, from scan %zu on",
+        travelled_, scans_ + 1);
+    }
+
+    // Proximity zone: granted on every scan while active. The proximity
+    // sensors, not the LiDAR, clear the start: at rest the LiDAR cannot
+    // verify the zone (the floor there is out of its view, and an obstacle
+    // can fall between its layers), so it gets no veto. An obstacle it does
+    // see still blocks its own column: occupied wins over the zone, cell by
+    // cell, in raw_column.
+    const bool zone_ok = zone_active;
     ++scans_;
     zone_granted_ += zone_ok ? 1 : 0;
 
@@ -371,6 +388,7 @@ private:
     used.pose.position.z = P.theta;
     used.pose.orientation.x = zone_ok ? 1.0 : 0.0;
     used.pose.orientation.y = static_cast<double>(scans_);
+    used.pose.orientation.z = travelled_;
     pose_pub_->publish(used);
     std_msgs::msg::Float64MultiArray mount;
     mount.data = {R00, R01, R02, R10, R11, R12, R20, R21, R22, tr.x, tr.y, tr.z};
@@ -399,6 +417,8 @@ private:
   std::deque<Pose2> poses_;
   std::vector<double> times_;
   size_t scans_ = 0, zone_granted_ = 0;
+  double zone_off_after_ = 10.0, travelled_ = 0.0, last_x_ = 0.0, last_y_ = 0.0;
+  bool zone_off_logged_ = false;
   std::unique_ptr<tf2_ros::Buffer> tf_buffer_;
   std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
   rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr pub_;

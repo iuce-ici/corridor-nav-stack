@@ -13,9 +13,11 @@ from the first, E4a and E1 are reported NOT VALID instead of PASS or FAIL.
       columns verified (one voxel of erosion); the replay applies that too
   E2  never inside an obstacle: no drivable cell whose centre lies inside a
       true obstacle footprint (ground truth pose, test apparatus)
-  E3  proximity zone: never granted while a true obstacle footprint reaches
-      into the half ellipse ahead of the bumper; granted on more than 95 % of
-      the scans where none does
+  E3  proximity zone: granted on every scan until the vehicle has travelled
+      10 m from rest, and never again after. The zone stands for proximity
+      sensors that clear the start; the LiDAR has no veto over it. A scenario
+      must keep the zone clear at rest: the checker reports any scan where a
+      true box reaches into the active zone as a broken scenario
   E4a the node's grid equals this replay on every scan
 
 Sensor mount and every threshold are written here from the agreed values,
@@ -23,8 +25,10 @@ not read from the node: sensor at base_link (4.2, 0, 1.0), pitched 0.20944 rad
 nose down; voxel 0.25 m, 0 to 4.5 m, lateral window +-3.75 m (15 voxels each side); floor below
 0.15 m; a pass ends 0.25 m before its return; missing returns ignored; body
 from x -1.0 to 4.0, half width 0.9 m, its footprint free by definition; zone a
-half ellipse centred on the middle of the front bumper, 5 m ahead by 1.5 m to
-each side, in the vehicle frame.
+band beside the body (x -1.0 to 4.0, |y| up to 1.5 m) plus a half ellipse
+centred on the middle of the front bumper, 5 m ahead by 1.5 m to each side,
+in the vehicle frame, switched off for good once the path length over the
+poses used reaches 10 m.
 
 Usage (from ~/ros2_ws):
   python3 src/corridor_experiments/scripts/analyse_free_space.py bags/NAME \\
@@ -50,14 +54,16 @@ VOX, Z_MAX, HW = 0.25, 4.5, 3.75
 FLOOR_Z, MARGIN = 0.15, 0.25
 BEHIND, AHEAD = 20.0, 40.0
 ZONE, ZONE_LAT, REAR, BUMPER, BODY_HW = 5.0, 1.5, -1.0, 4.0, 0.9
+ZONE_OFF = 10.0          # metres travelled from rest
 
 
 def in_zone(xb, yb):
-    """Base_link points inside the half ellipse, boundary included; same
-    arithmetic as the node."""
+    """Base_link points inside the zone, boundaries included: the band beside
+    the body or the half ellipse ahead; same arithmetic as the node."""
+    band = (xb >= REAR) & (xb <= BUMPER) & (np.abs(yb) <= ZONE_LAT)
     u = (xb - BUMPER) / ZONE
     v = yb / ZONE_LAT
-    return (xb >= BUMPER) & (u * u + v * v <= 1.0)
+    return band | ((xb >= BUMPER) & (u * u + v * v <= 1.0))
 
 
 def in_footprint(xb, yb):
@@ -173,17 +179,6 @@ class Memory:
                          zip(egx[new], eiy[new], eiz[new], bx[keep][new], by[keep][new],
                              bz[keep][new], sx_[keep][new], sy_[keep][new], sz_[keep][new])]
 
-    def zone_ok(self, px, py, pth):
-        """No occupied voxel (any height) with its centre in the ellipse."""
-        c, s = math.cos(pth), math.sin(pth)
-        col = self.occ.any(axis=2)
-        gi, ji = np.nonzero(col)
-        dx = (gi + self.g0 + 0.5) * VOX - px
-        dy = -HW + (ji + 0.5) * VOX - py
-        xb = c * dx + s * dy
-        yb = -s * dx + c * dy
-        return not in_zone(xb, yb).any()
-
     def cells(self, X, Y, px, py, pth, zone):
         """Arrays of world x, y: value 0 drivable, 50 not verified, 100
         occupied or outside; and, for the column each point falls in, whether
@@ -266,7 +261,7 @@ def main():
 
     n = mism = e1 = e2 = 0
     why_shown = [0]
-    z_near = z_near_granted = z_clear = z_clear_granted = 0
+    z_on = z_on_granted = z_off = z_off_granted = z_broken = 0
     zone_disagree = 0
     scans = sorted(data["/scan/points"].items())
     # Scans the node used (it reported a pose) that the bag does not hold:
@@ -282,6 +277,9 @@ def main():
     before = counts[0] - 1
     gaps = sum(1 for a, b in zip(counts, counts[1:]) if b != a + 1)
     complete = before == 0 and gaps == 0 and not used_missing
+    travelled, last_xy = 0.0, None
+    travel_dev = 0.0
+    off_at = None              # (travelled, scan time) of the first scan with the zone off
     for st, cl in scans:
         used = data["/free_space/pose"].get(st)
         if used is None:
@@ -293,7 +291,14 @@ def main():
                                np.asarray(raw["z"], float)])
         pts = pts[np.all(np.isfinite(pts), axis=1)]
         mem.insert(px, py, pth, pts, mount)
-        zone = mem.zone_ok(px, py, pth)
+        if last_xy is not None:
+            travelled += math.hypot(px - last_xy[0], py - last_xy[1])
+        last_xy = (px, py)
+        travel_dev = max(travel_dev, abs(travelled - P.orientation.z))
+        active = travelled < ZONE_OFF
+        if not active and off_at is None:
+            off_at = (travelled, st / 1e9)
+        zone = active
         if why:
             cw, sw = math.cos(pth), math.sin(pth)
             for (g, j, k, xb_, yb_, zb_, xs_, ys_, zs_) in mem.last_new:
@@ -367,8 +372,8 @@ def main():
                     ylo = -HW + ji * VOX
                     e2rows.append((st / 1e9, vx, px - vx, face, depth, evd, u, w, (ylo, ylo + VOX)))
 
-        # E3: does any true box footprint reach into the half ellipse, in the
-        # true vehicle frame? Box sampled every 2 cm, edges included.
+        # Scenario check: does any true box reach into the zone (band or half
+        # ellipse), in the true vehicle frame? Box sampled every 2 cm.
         near = False
         for bx, by in boxes:
             u = np.linspace(-sx / 2, sx / 2, max(2, int(sx / 0.02) + 1))
@@ -378,12 +383,13 @@ def main():
             byl = -stt * (BU - vx) + ct * (BW - vy)
             if in_zone(bxl, byl).any():
                 near = True
-        if near:
-            z_near += 1
-            z_near_granted += int(P.orientation.x > 0.5)
+        if not active:
+            z_off += 1
+            z_off_granted += int(P.orientation.x > 0.5)
         else:
-            z_clear += 1
-            z_clear_granted += int(P.orientation.x > 0.5)
+            z_on += 1
+            z_on_granted += int(P.orientation.x > 0.5)
+            z_broken += int(near)
 
     print(f"bag: {sys.argv[1]}, scans compared {n}")
     print(f"scans the node inserted before the recording caught its first: {before}; "
@@ -397,7 +403,7 @@ def main():
                   f"node {d_[4]:3d}, replay {d_[5]:3d}, replay floor evidence {d_[6]}")
     invalid = "NOT VALID: the bag lacks scans the node built its map from; record again"
     print(f"E4a node grid against replay: {mism} differing cells over {n} grids -> "
-          f"{('PASS' if mism == 0 else 'FAIL') if complete else invalid}; "
+          f"{('PASS' if mism == 0 and zone_disagree == 0 else 'FAIL') if complete else invalid}; "
           f"zone decision differs on {zone_disagree} scans")
     print(f"E1  drivable without floor evidence or zone: {e1} -> "
           f"{('PASS' if e1 == 0 else 'FAIL') if complete else invalid}")
@@ -424,11 +430,14 @@ def main():
                 print(f"    scan {r[0]:8.3f} s  true x {r[1]:6.2f}  EKF-true {r[2]:+.3f}  {r[3]:5s} "
                       f"depth {r[4]:.3f}  u {r[6]:+.3f} w {r[7]:+.3f}  voxel y {r[8][0]:+.2f} to "
                       f"{r[8][1]:+.2f}  evidence: {r[5]}")
-    share = z_clear_granted / z_clear if z_clear else float('nan')
-    ok3 = z_near_granted == 0 and (z_clear == 0 or share > 0.95)
-    print(f"E3  zone granted with a box in the ellipse: {z_near_granted} of {z_near} scans; "
-          f"granted with none: {z_clear_granted} of {z_clear} ({100 * share:.1f} %) -> "
-          f"{'PASS' if ok3 else 'FAIL'}")
+    print(f"distance travelled from rest: replay against node, largest difference "
+          f"{travel_dev:.2e} m; zone switched off "
+          + (f"at {off_at[0]:.2f} m, scan {off_at[1]:.3f} s" if off_at else "never (under 10 m)"))
+    ok3 = z_on_granted == z_on and z_off_granted == 0
+    print(f"E3  zone granted before the switch off on {z_on_granted} of {z_on} scans (must be all), "
+          f"after on {z_off_granted} of {z_off} (must be 0) -> {'PASS' if ok3 else 'FAIL'}")
+    print(f"scenario: scans with a true box inside the active zone: {z_broken}"
+          + ("" if z_broken == 0 else "  <- the scenario breaks the start assumption"))
 
 
 if __name__ == "__main__":
