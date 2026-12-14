@@ -15,7 +15,7 @@ test apparatus; the system under test never reads it.
 
 Rules, as agreed: walls from the fitted geometry as in 3d-1 (lethal beyond
 half width less 1.0 m, blocked beyond half width less 1.3 m, quadratic lateral
-cost 0 to 98 inside); each track a padded region from its near face to its
+open cells 0: since 3d-3 the lateral cost is the planner's); each track a padded region from its near face to its
 near face plus its reported length, y across its measured width (no lateral
 pad since the drivable map carries the obstacle's extent),
 lethal within 1.0 m and blocked within 1.3 m; every non-drivable cell (value
@@ -81,9 +81,7 @@ def replay(lateral_offset, heading_error, corridor_width, drv, tracks):
 
     d = (YB - (m * XB + c)) / norm
     ad = np.abs(d)
-    r = ad / wall_block
-    lat = np.floor(float(COST_MAX) * r * r + 0.5)    # lround, all values >= 0
-    val = np.where(ad > wall_lethal, 100, np.where(ad > wall_block, 99, lat)).astype(np.int64)
+    val = np.where(ad > wall_lethal, 100, np.where(ad > wall_block, 99, 0)).astype(np.int64)
 
     # Non-drivable cells, with a band outside the grid counted non-drivable
     # ahead and to the sides, but not behind the rear axle.
@@ -107,6 +105,7 @@ def replay(lateral_offset, heading_error, corridor_width, drv, tracks):
         live = val != 100
         val = np.where(live & (dist <= TIGHT), 100,
                        np.where(live & (dist <= LOOSE), np.maximum(val, 99), val))
+
     return val
 
 

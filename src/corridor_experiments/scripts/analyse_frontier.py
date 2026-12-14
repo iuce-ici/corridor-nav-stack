@@ -22,8 +22,20 @@ of its scan. The replay is written independently of the planner.
       L the length of the published path, at most 2.0 m/s, 0 for an empty
       path; it is checked both as that closed form and as the inequality.
 
-Step cost, as in 3d-2: length * (1 + c / 98), length 0.25 m straight or
-0.25 * sqrt(2) m diagonal, c the cost of the cell entered.
+Step cost: length * (1 + c / 98), length 0.25 m straight or 0.25 * sqrt(2) m
+diagonal, c the lateral cost of the cell entered against the reference line
+(3d-3, R6c): by default the fitted centreline; for an obstacle whose near
+face column has its centreline cell closed (99 or more) and whose near face
+is within 15 m of the bumper (base_link x less 4.0), a straight ramp from
+the vehicle, or from where the previous obstacle's reference left its gap,
+to the middle of the open stretch on the path's side in the near face
+column; beside it, while the centreline cell stays closed, the middle of the
+open stretch on that side nearest the previous column's reference; then back
+to the centreline at the slope of the approach. c = min(98, lround(98 (d/w)^2)),
+d the distance to the reference, w the half width of the cell's open stretch
+in its column, cell edges included. The reference is rebuilt here from the
+recorded geometry, grid and tracks, with each track taken on the side the
+path takes.
 
 Usage (from ~/ros2_ws):
   python3 src/corridor_experiments/scripts/analyse_frontier.py bags/NAME [--sides]
@@ -32,7 +44,7 @@ Usage (from ~/ros2_ws):
            past the near face (a side that does not is closed), and the
            replayed costs C_R and C_L to the nearer of the two reaches, with
            nearer tracks held on the sides the path took
-Record: /cost_grid /obstacle_tracks /planned_path /allowed_speed
+Record: /cost_grid /obstacle_tracks /planned_path /allowed_speed /corridor_geometry
 """
 import heapq
 import math
@@ -40,9 +52,11 @@ import sys
 
 import numpy as np
 
-TOPICS = ["/cost_grid", "/obstacle_tracks", "/planned_path", "/allowed_speed"]
+TOPICS = ["/cost_grid", "/obstacle_tracks", "/planned_path", "/allowed_speed",
+          "/corridor_geometry"]
 BLOCKED = 99
 BUMPER, DECEL, REACTION, MARGIN, V_MAX = 4.0, 2.0, 0.1, 0.5, 2.0
+TRIGGER = 15.0           # near face to bumper, m: the reference ramps inside it
 TOL = 1e-9
 
 
@@ -71,8 +85,98 @@ def frontier(cost, si, sj):
     return far
 
 
+def lround(v):
+    return math.floor(v + 0.5) if v >= 0 else -math.floor(-v + 0.5)
+
+
 def step_cost(c, diag, res):
-    return (res * math.sqrt(2.0) if diag else res) * (1.0 + c / 98.0)
+    return (res * math.sqrt(2.0) if diag else res) * (1.0 + 1.0 * c / 98.0)
+
+
+class Ref:
+    """The planner's reference line, rebuilt independently (R6c)."""
+
+    def __init__(self, cost, ox, oy, res, geo):
+        self.cost, self.ox, self.oy, self.res = cost, ox, oy, res
+        ny, nx = cost.shape
+        self.ny, self.nx = ny, nx
+        m = -math.tan(geo.heading_error)
+        norm = math.sqrt(1.0 + m * m)
+        c = -geo.lateral_offset * norm
+        self.centre = [m * (ox + (i + 0.5) * res) + c for i in range(nx)]
+        self.centre_row = [lround((self.centre[i] - oy) / res - 0.5) for i in range(nx)]
+        self.half = np.full((ny, nx), 0.5 * res)
+        for i in range(nx):
+            j = 0
+            while j < ny:
+                if not self.passable(j, i):
+                    j += 1
+                    continue
+                e = j
+                while e + 1 < ny and self.passable(e + 1, i):
+                    e += 1
+                self.half[j:e + 1, i] = 0.5 * (e - j) * res + 0.5 * res
+                j = e + 1
+
+    def passable(self, j, i, shut=None):
+        c = int(self.cost[j, i])
+        return c < BLOCKED and c >= 0 and (shut is None or not shut[j, i])
+
+    def lateral(self, j, i, y_ref):
+        y = self.oy + (j + 0.5) * self.res
+        r = abs(y - y_ref) / self.half[j, i]
+        return min(98, lround(98.0 * r * r))
+
+    def closed_centre(self, i):
+        r = self.centre_row[i]
+        return r < 0 or r >= self.ny or not self.passable(r, i)
+
+    def stretch(self, i, y_obs, side, y_near, shut):
+        best, found, out = math.inf, False, None
+        j = 0
+        while j < self.ny:
+            if not self.passable(j, i, shut):
+                j += 1
+                continue
+            e = j
+            while e + 1 < self.ny and self.passable(e + 1, i, shut):
+                e += 1
+            lo, hi = self.oy + (j + 0.5) * self.res, self.oy + (e + 0.5) * self.res
+            on_side = hi < y_obs if side == "R" else lo > y_obs
+            if on_side:
+                d = lo - y_near if y_near < lo else (y_near - hi if y_near > hi else 0.0)
+                if d < best:
+                    best, found, out = d, True, (j, e)
+            j = e + 1
+        return out if found else None
+
+    def with_obstacle(self, ref, anchor, t, col, side, shut):
+        y = list(ref)
+        a0, y0 = anchor
+        if not self.closed_centre(col) or t.x - BUMPER > TRIGGER or col <= a0:
+            return y, anchor
+        st = self.stretch(col, t.y, side, t.y, shut)
+        if st is None:
+            return y, anchor
+        gap = self.oy + (0.5 * (st[0] + st[1]) + 0.5) * self.res
+        for i in range(a0, col + 1):
+            y[i] = y0 + (gap - y0) * (i - a0) / float(col - a0)
+        slope = abs(gap - y0) / float(col - a0)
+        e = col
+        for i in range(col + 1, self.nx):
+            if not self.closed_centre(i):
+                break
+            st = self.stretch(i, t.y, side, y[i - 1], shut)
+            if st is None:
+                break
+            y[i] = self.oy + (0.5 * (st[0] + st[1]) + 0.5) * self.res
+            e = i
+        off = y[e] - self.centre[e]
+        for i in range(e + 1, self.nx):
+            mag = max(0.0, abs(off) - slope)
+            off = -mag if off < 0.0 else mag
+            y[i] = self.centre[i] + off
+        return y, (e, y[e])
 
 
 def reach_col(cost, si, sj, shut):
@@ -92,8 +196,9 @@ def reach_col(cost, si, sj, shut):
     return far
 
 
-def best_cost(cost, si, sj, goal, shut, res):
-    """Dijkstra, forward moves only, to any cell of column `goal`."""
+def best_cost(cost, si, sj, goal, shut, res, R, ref):
+    """Dijkstra, forward moves only, to any cell of column `goal`, with the
+    lateral cost against reference `ref`."""
     ny, nx = cost.shape
     dist = {(sj, si): 0.0}
     pq = [(0.0, sj, si)]
@@ -110,7 +215,7 @@ def best_cost(cost, si, sj, goal, shut, res):
             c = int(cost[nj, ni])
             if c >= BLOCKED or c < 0 or shut[nj, ni]:
                 continue
-            nd = d + step_cost(c, dj != 0, res)
+            nd = d + step_cost(R.lateral(nj, ni, ref[ni]), dj != 0, res)
             if nd < dist.get((nj, ni), math.inf):
                 dist[(nj, ni)] = nd
                 heapq.heappush(pq, (nd, nj, ni))
@@ -166,11 +271,13 @@ def main():
     tally = {"R": 0, "L": 0}
     why_l = {"right closed": 0, "left cheaper by more than 3 %": 0, "kept left (within 10 %)": 0}
     changes = []
+    ramps = []          # (scan time, near face, path y at the bumper column, reference y there)
     for st, path in sorted(data["/planned_path"].items()):
         grid = data["/cost_grid"].get(st)
         trk = data["/obstacle_tracks"].get(st)
         spd = data["/allowed_speed"].get(st)
-        if grid is None or trk is None or spd is None:
+        geo = data["/corridor_geometry"].get(st)
+        if grid is None or trk is None or spd is None or geo is None:
             unpaired += 1
             continue
         n += 1
@@ -184,6 +291,8 @@ def main():
         cells = [(int(round((p.pose.position.y - oy) / res - 0.5)),
                   int(round((p.pose.position.x - ox) / res - 0.5))) for p in path.poses]
         yc_all = oy + (np.arange(ny) + 0.5) * res
+        R = Ref(cost, ox, oy, res, geo)
+        ref, anchor = list(R.centre), (si, 0.0)
 
         # (b) shape of the path
         bad_b = False
@@ -211,16 +320,18 @@ def main():
                 continue
             yp = ycol[col]
             side = "R" if yp < t.y else ("L" if yp > t.y else "?")
+            sr = held.copy(); sr[yc_all >= t.y, col] = True
+            sl = held.copy(); sl[yc_all <= t.y, col] = True
+            ref_r = R.with_obstacle(ref, anchor, t, col, "R", sr)
+            ref_l = R.with_obstacle(ref, anchor, t, col, "L", sl)
             if sides and side in ("R", "L"):
-                sr = held.copy(); sr[yc_all >= t.y, col] = True
-                sl = held.copy(); sl[yc_all <= t.y, col] = True
                 rr, rl = reach_col(cost, si, sj, sr), reach_col(cost, si, sj, sl)
                 open_r, open_l = rr > col, rl > col
                 cr = cl = math.nan
                 if open_r and open_l:
                     common = min(rr, rl)
-                    cr = best_cost(cost, si, sj, common, sr, res)
-                    cl = best_cost(cost, si, sj, common, sl, res)
+                    cr = best_cost(cost, si, sj, common, sr, res, R, ref_r[0])
+                    cl = best_cost(cost, si, sj, common, sl, res, R, ref_l[0])
                 m = (cl - cr) / min(cl, cr) if open_r and open_l else math.nan
                 tally[side] += 1
                 prev = last_side.get(t.id, (None, None))[0]
@@ -242,9 +353,14 @@ def main():
             if side == "R":
                 shut[yc_all >= t.y, col] = True
                 held[yc_all >= t.y, col] = True
+                ref, anchor = ref_r
             elif side == "L":
                 shut[yc_all <= t.y, col] = True
                 held[yc_all <= t.y, col] = True
+                ref, anchor = ref_l
+        bump = int(round((BUMPER - ox) / res - 0.5))
+        if any(abs(ref[i] - R.centre[i]) > 1e-9 for i in range(si, min(len(ref), si + 4))) and bump in ycol:
+            ramps.append((st, ycol[bump], ref[bump]))
         F = reach_col(cost, si, sj, shut) if cells else F0
         fronts.append((F - si) * res)
         if cells and cells[-1][1] != F:
@@ -255,9 +371,9 @@ def main():
         if cells and not bad_b:
             pcost = 0.0
             for (j0, i0), (j1, i1) in zip(cells, cells[1:]):
-                pcost += step_cost(int(cost[j1, i1]), j1 != j0, res)
+                pcost += step_cost(R.lateral(j1, i1, ref[i1]), j1 != j0, res)
                 length += res * math.sqrt(2.0) if j1 != j0 else res
-            opt = best_cost(cost, si, sj, F, shut, res)
+            opt = best_cost(cost, si, sj, F, shut, res, R, ref)
             if abs(opt - pcost) > 1e-6 * max(1.0, opt):
                 e5c += 1
                 if len(examples) < 10:
@@ -286,6 +402,13 @@ def main():
     print(f"E6  allowed speed: {e6} failing scans -> {'PASS' if e6 == 0 and n > 0 else 'FAIL'}")
     for e in examples:
         print(e)
+    if ramps:
+        py = np.array([r[1] for r in ramps])
+        print(f"reference ramping (R6c) on {len(ramps)} paths: path y at the bumper column "
+              f"median {np.median(py):+.2f} m, range {py.min():+.2f} to {py.max():+.2f} m; first at "
+              f"{ramps[0][0] / 1e9:.3f} s")
+    else:
+        print("reference ramping (R6c) on 0 paths")
     if sides:
         print(f"sides taken by the paths: R {tally['R']}, L {tally['L']}; left taken because: "
               + ", ".join(f"{k} {v}" for k, v in why_l.items()))

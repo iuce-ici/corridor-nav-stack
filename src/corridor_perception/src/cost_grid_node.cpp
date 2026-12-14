@@ -21,10 +21,12 @@
 //   100  lethal: the vehicle centre here would put the body, or a steered
 //        wheel, into a wall or an obstacle. Inside tight_radius.
 //   99   blocked for NEW paths only: between tight_radius and loose_radius.
-//   0..lateral_cost_max (at most 98)
-//        lateral cost, quadratic in distance from the fitted centreline, so
-//        the cheapest path through an empty corridor is the centre and the
-//        vehicle returns there by itself after an obstacle.
+//   0    open. Since 3d-3 this grid carries safety only. Where in the open
+//        space a path should run (the lateral cost) is the planner's
+//        business: its reference line ramps into the gap on the side it has
+//        chosen around an obstacle, and only the planner knows that side.
+//        Until 3d-3 open cells carried a lateral cost, quadratic in distance
+//        from the fitted centreline, up to lateral_cost_max.
 //
 // The two radii are the hysteresis. The planner treats 99 and above as
 // blocked when it plans; the validator treats only 100 as blocked when it
@@ -157,7 +159,8 @@ public:
     RCLCPP_INFO(get_logger(),
       "cost_grid up: %d by %d cells at %.2f m, x 0 to %.1f, y +-%.1f, "
       "tight %.2f m, loose %.2f m, lateral pad %.2f m, lateral cost max %ld, "
-      "non-drivable cells inflated like obstacles, no shadow",
+      "non-drivable cells inflated like obstacles, no shadow, open cells 0 (lateral cost in "
+      "the planner)",
       nx_, ny_, resolution_, x_max_, y_half_, tight_radius_, loose_radius_,
       lateral_pad_, lateral_cost_max_);
   }
@@ -303,8 +306,6 @@ private:
     grid.info.origin.orientation.w = 1.0;
     grid.data.assign(static_cast<size_t>(nx_) * static_cast<size_t>(ny_), 0);
 
-    const double cost_scale = static_cast<double>(lateral_cost_max_);
-
     for (int j = 0; j < ny_; ++j) {
       const double y = -y_half_ + j * resolution_;
       for (int i = 0; i < nx_; ++i) {
@@ -319,8 +320,7 @@ private:
         } else if (ad > wall_block) {
           value = 99;
         } else {
-          const double r = ad / wall_block;
-          value = static_cast<int>(std::lround(cost_scale * r * r));
+          value = 0;                                      // open
         }
 
         // Non-drivable space and obstacles only ever raise a cell.
