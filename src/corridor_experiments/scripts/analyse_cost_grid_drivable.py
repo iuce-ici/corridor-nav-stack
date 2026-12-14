@@ -16,7 +16,8 @@ test apparatus; the system under test never reads it.
 Rules, as agreed: walls from the fitted geometry as in 3d-1 (lethal beyond
 half width less 1.0 m, blocked beyond half width less 1.3 m, quadratic lateral
 cost 0 to 98 inside); each track a padded region from its near face to its
-near face plus its reported length, y across its width plus 0.5 m each side,
+near face plus its reported length, y across its measured width (no lateral
+pad since the drivable map carries the obstacle's extent),
 lethal within 1.0 m and blocked within 1.3 m; every non-drivable cell (value
 other than 0, or outside the drivable grid) inflated the same way, distance
 measured from the cell centre to that cell's square; outside the drivable
@@ -35,7 +36,7 @@ import sys
 import numpy as np
 
 RES, X_MAX, Y_HALF = 0.25, 30.0, 6.0
-TIGHT, LOOSE, PAD, COST_MAX = 1.0, 1.3, 0.5, 98
+TIGHT, LOOSE, PAD, COST_MAX = 1.0, 1.3, 0.0, 98
 HALF_CORRIDOR = 4.0
 TOPICS = ["/cost_grid", "/drivable", "/corridor_geometry", "/obstacle_tracks",
           "/model/vehicle/pose"]

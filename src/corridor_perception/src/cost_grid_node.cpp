@@ -61,8 +61,14 @@
 //   edge-on corner lost 0.96 to 0.98 of one azimuth step every scan, and an
 //   ordinary edge lost up to 1.28 steps between 10 and 20 m of sensor range,
 //   mechanism not identified. The worst per-side loss over every scan was
-//   0.22 m. lateral_pad is added to each side to cover it; it is a fixed
-//   bound, not range dependent.
+//   0.22 m. In 3d-1 and 3d-2, when tracks were the only source of an
+//   obstacle's extent, lateral_pad (0.5 m) was added to each side to cover
+//   it. Since 3d-3 the drivable map carries the extent with evidence: the
+//   faces the LiDAR hits are occupied, the obstacle's own voxels are never
+//   verified, and one voxel of erosion surrounds them. Counting the pad as
+//   well left a single row of cells beside a centred box in a 3.7 m gap, and
+//   the side flickered on 81 of 400 grids. So lateral_pad now defaults to 0;
+//   it remains a parameter. A track still marks its measured width.
 //
 // Nothing is published when the corridor geometry of THIS scan is missing or
 // invalid. An all-free grid would assert the corridor is clear, which is not
@@ -104,7 +110,7 @@ public:
     y_half_ = declare_parameter("y_half", 6.0);
     tight_radius_ = declare_parameter("tight_radius", 1.0);
     loose_radius_ = declare_parameter("loose_radius", 1.3);
-    lateral_pad_ = declare_parameter("lateral_pad", 0.5);
+    lateral_pad_ = declare_parameter("lateral_pad", 0.0);   // was 0.5 before /drivable
     lateral_cost_max_ = std::clamp<int64_t>(
       declare_parameter("lateral_cost_max", 98), 0, 98);
     hold_timeout_ = declare_parameter("hold_timeout", 0.5);

@@ -2,9 +2,21 @@
 // Must never subscribe to Gazebo ground truth.
 //
 // A* over the cost grid, rebuilt from scratch on every grid. No map, no goal
-// pose and no global frame: the path runs from the vehicle origin to ANY cell
-// in the last column of the grid, which is simply the cheapest way forward
-// through what the vehicle can currently see, under the side rule below.
+// pose and no global frame. The goal is the FRONTIER (3d-3): the furthest
+// column a forward path can reach through cells below blocked_from, once the
+// side rule below has fixed a side for every obstacle. The path runs from the
+// vehicle origin to the cheapest reachable cell of that column. With the cost grid built on /drivable, cells the
+// LiDAR has not verified are blocked, so the frontier is where verified free
+// space ends; on an open grid it is the last column, as in 3d-2.
+//
+// Allowed speed, /allowed_speed (geometry_msgs/TwistStamped, linear.x, stamp
+// of the grid): the largest v with
+//     v^2 / (2 decel) + v * reaction <= L_free - stop_margin,
+//     L_free = path length - bumper,
+// capped at v_max, and 0 when there is no path. The path is the path of
+// base_link at the rear axle and the bumper is `bumper` metres ahead of it, so
+// the free length that counts is the path length less the bumper: the vehicle
+// can always stop with its bumper stop_margin short of the frontier.
 //
 // Moves are forward only: from column i to column i + 1, straight or one row
 // to either side. The path is therefore a single y for every x. A vehicle
@@ -24,15 +36,21 @@
 // centreline whenever w > 0.1.
 //
 // Side rule, for every confirmed track on /obstacle_tracks with the grid's
-// stamp, nearest first:
+// stamp whose near face lies before the unconstrained frontier, nearest
+// first:
 //   "right of track k" closes, in the column of its near face, every cell
 //   whose centre is at or left of the track's y; "left" is the mirror image.
-//   If, in that column, only one side has any open cell (below blocked_from
-//   and not closed by a nearer track's side), that side is forced and no
-//   search is run; most decisions are of this kind (P7 cost). Otherwise,
-//   with the nearer tracks' sides already fixed, the best path is found for
-//   each side of track k, giving C_R and C_L, and m = (C_L - C_R) / min.
-//   Only one side passable: that side.
+//   With the nearer tracks' sides already fixed, each side's reach is the
+//   furthest column a path gets to with that side taken. A side is CLOSED
+//   only if it cannot get past the near face column: it cannot come
+//   alongside the obstacle. Only one side open: that side (counted forced).
+//   Both open: the best path on each side to the nearer of the two reaches,
+//   a column both get to, gives C_R and C_L, and m = (C_L - C_R) / min.
+// 3d-3, first version, compared the sides at the single furthest column and
+// called a side closed if it fell short of it. At 26 m the verified space is
+// ragged and that column often held one open cell, so a side that passed the
+// box by 10 m was "closed" for being 0.25 m short at the horizon: 81 switches
+// in 400 grids on a centred box, every one of them of that kind.
 //   New track:        right, unless m < -e (left cheaper by more than e).
 //   Committed track:  keep its side, unless the other side is cheaper by more
 //                     than h (h > e), or the committed side has closed.
@@ -51,13 +69,19 @@
 // The path is the cheapest one under the chosen sides, not the cheapest
 // overall: that is the point of the rule.
 //
-// Heuristic: remaining columns times the cheapest possible step (0.25 m at
-// zero cost). It never overestimates, so each search is optimal under its
+// 3d-2 decided "forced" sides from open cells in the near face column alone,
+// without a search. On /drivable that is no longer sound: an open cell there
+// can be cut off from the start by unknown space, so a side could be forced
+// that cannot reach the frontier. Both sides are now always searched.
+//
+// Heuristic: columns remaining to the frontier times the cheapest possible
+// step (0.25 m at zero cost). It never overestimates, so each search is optimal under its
 // constraints. The 3d-2 criterion P2 checks that independently.
 //
 // Output, /planned_path (nav_msgs/Path, base_link, stamp of the grid):
 //   a pose at the centre of every cell on the path, or
-//   NO poses when no path exists: an empty path means "blocked".
+//   NO poses when no path exists or the frontier is the start column itself:
+//   an empty path means "blocked", and the allowed speed is then 0.
 // Nothing at all is published when no grid arrives. The cost grid publishes
 // nothing when the corridor geometry is missing, stale or invalid, and this
 // node only ticks on a grid, so "I do not know where the walls are" stays
@@ -68,6 +92,7 @@
 #include <nav_msgs/msg/occupancy_grid.hpp>
 #include <nav_msgs/msg/path.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
+#include <geometry_msgs/msg/twist_stamped.hpp>
 #include <corridor_msgs/msg/obstacle_track_array.hpp>
 
 #include <algorithm>
@@ -93,8 +118,14 @@ public:
     blocked_from_ = declare_parameter("blocked_from", 99);
     side_bias_ = declare_parameter("side_bias", 0.03);       // e
     side_switch_ = declare_parameter("side_switch", 0.10);   // h
+    bumper_ = declare_parameter("bumper", 4.0);              // ahead of base_link
+    decel_ = declare_parameter("decel", 2.0);                // m/s^2
+    reaction_ = declare_parameter("reaction", 0.1);          // s
+    stop_margin_ = declare_parameter("stop_margin", 0.5);    // m
+    v_max_ = declare_parameter("v_max", 2.0);                // m/s
 
     pub_ = create_publisher<nav_msgs::msg::Path>("/planned_path", 10);
+    speed_pub_ = create_publisher<geometry_msgs::msg::TwistStamped>("/allowed_speed", 10);
     // Best effort subscribers are compatible with reliable and best effort
     // publishers alike.
     track_sub_ = create_subscription<corridor_msgs::msg::ObstacleTrackArray>(
@@ -106,8 +137,10 @@ public:
 
     RCLCPP_INFO(get_logger(),
       "path_planner up: A*, forward only, centre weight %.2f, cells blocked from %ld, "
-      "side rule right unless left cheaper by %.1f %%, switch at %.1f %%",
-      centre_weight_, blocked_from_, 100.0 * side_bias_, 100.0 * side_switch_);
+      "side rule right unless left cheaper by %.1f %%, switch at %.1f %%; goal the frontier; "
+      "allowed speed from v^2/(2*%.1f) + %.2f v <= path - %.1f - %.1f m, at most %.1f m/s",
+      centre_weight_, blocked_from_, 100.0 * side_bias_, 100.0 * side_switch_,
+      decel_, reaction_, bumper_, stop_margin_, v_max_);
   }
 
 private:
@@ -125,6 +158,7 @@ private:
     double res, ox, oy;
     const int8_t * data;
     int si, sj;
+    int goal_col;      // the frontier
   };
 
   static int64_t stamp_ns(const builtin_interfaces::msg::Time & t)
@@ -146,10 +180,71 @@ private:
     }
   }
 
-  // Best path cost from the start to any last column cell, with the cells in
-  // `shut` closed in addition to those at blocked_from_ and above. Fills
-  // `chain` with the cell indices of the path when one exists.
-  double search(const Grid & G, const std::vector<char> & shut, std::vector<int> * chain) const
+  // Open for a path: below blocked_from_ and not negative (unknown).
+  bool passable(int c) const { return c < blocked_from_ && c >= 0; }
+
+  // The frontier: the furthest column a forward path reaches from the start
+  // through passable cells. The start cell itself is exempt.
+  int frontier(const Grid & G) const
+  {
+    std::vector<char> reach(static_cast<size_t>(G.ny), 0), next(static_cast<size_t>(G.ny), 0);
+    reach[static_cast<size_t>(G.sj)] = 1;
+    int far = G.si;
+    for (int i = G.si + 1; i < G.nx; ++i) {
+      bool any = false;
+      for (int j = 0; j < G.ny; ++j) {
+        next[static_cast<size_t>(j)] = 0;
+        if (!passable(static_cast<int>(G.data[static_cast<size_t>(j) * G.nx + i]))) { continue; }
+        for (int dj = -1; dj <= 1; ++dj) {
+          const int pj = j + dj;
+          if (pj >= 0 && pj < G.ny && reach[static_cast<size_t>(pj)]) {
+            next[static_cast<size_t>(j)] = 1;
+            any = true;
+            break;
+          }
+        }
+      }
+      if (!any) { break; }
+      reach.swap(next);
+      far = i;
+    }
+    return far;
+  }
+
+  // The furthest column reachable from the start through passable cells not
+  // in `shut`. The start cell itself is exempt.
+  int reach(const Grid & G, const std::vector<char> & shut) const
+  {
+    std::vector<char> on(static_cast<size_t>(G.ny), 0), next(static_cast<size_t>(G.ny), 0);
+    on[static_cast<size_t>(G.sj)] = 1;
+    int far = G.si;
+    for (int i = G.si + 1; i < G.nx; ++i) {
+      bool any = false;
+      for (int j = 0; j < G.ny; ++j) {
+        const size_t k = static_cast<size_t>(j) * G.nx + i;
+        next[static_cast<size_t>(j)] = 0;
+        if (!passable(static_cast<int>(G.data[k])) || shut[k]) { continue; }
+        for (int dj = -1; dj <= 1; ++dj) {
+          const int pj = j + dj;
+          if (pj >= 0 && pj < G.ny && on[static_cast<size_t>(pj)]) {
+            next[static_cast<size_t>(j)] = 1;
+            any = true;
+            break;
+          }
+        }
+      }
+      if (!any) { break; }
+      on.swap(next);
+      far = i;
+    }
+    return far;
+  }
+
+  // Best path cost from the start to any cell of column `goal`, with the
+  // cells in `shut` closed in addition to those not passable. Fills `chain`
+  // with the cell indices of the path when one exists.
+  double search(const Grid & G, const std::vector<char> & shut, std::vector<int> * chain,
+                int goal_col) const
   {
     const int n = G.nx * G.ny;
     const double diag = G.res * std::sqrt(2.0);
@@ -161,7 +256,7 @@ private:
     std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> open;
     const int start = G.sj * G.nx + G.si;
     g[start] = 0.0;
-    open.push({heuristic(G.si, G.nx, G.res), 0.0, start});
+    open.push({heuristic(G.si, goal_col, G.res), 0.0, start});
 
     int goal = -1;
     while (!open.empty()) {
@@ -171,20 +266,21 @@ private:
       closed[e.idx] = 1;
       const int i = e.idx % G.nx;
       const int j = e.idx / G.nx;
-      if (i == G.nx - 1) { goal = e.idx; break; }      // any cell in the last column
+      if (i == goal_col) { goal = e.idx; break; }      // any cell of the goal column
 
       for (int dj = -1; dj <= 1; ++dj) {
         const int ni = i + 1, nj = j + dj;
         if (nj < 0 || nj >= G.ny) { continue; }
         const int nidx = nj * G.nx + ni;
+        if (ni > goal_col) { continue; }
         const int c = static_cast<int>(G.data[nidx]);
-        if (c >= blocked_from_ || c < 0 || shut[nidx]) { continue; }
+        if (!passable(c) || shut[nidx]) { continue; }
         const double step = (dj == 0 ? G.res : diag) * (1.0 + centre_weight_ * c / 98.0);
         const double ng = g[e.idx] + step;
         if (ng < g[nidx]) {
           g[nidx] = ng;
           parent[nidx] = e.idx;
-          open.push({ng + heuristic(ni, G.nx, G.res), ng, nidx});
+          open.push({ng + heuristic(ni, goal_col, G.res), ng, nidx});
         }
       }
     }
@@ -261,8 +357,10 @@ private:
       return;
     }
 
+    G.goal_col = frontier(G);      // unconstrained; the side rule may shorten it
+
     std::vector<char> shut(static_cast<size_t>(G.nx) * G.ny, 0);
-    if (tr) {      // without tracks: no side rule, the memory is kept
+    if (tr && G.goal_col > G.si) {      // without tracks: no side rule, the memory is kept
       std::vector<const corridor_msgs::msg::ObstacleTrack *> order;
       std::unordered_set<uint32_t> present;
       for (const auto & t : tr->tracks) { order.push_back(&t); present.insert(t.id); }
@@ -271,48 +369,37 @@ private:
 
       for (const auto * t : order) {
         const int col = static_cast<int>(std::lround((t->x - G.ox) / G.res - 0.5));
-        if (col <= G.si || col >= G.nx) { continue; }   // behind the start or beyond the grid
-
-        // Which sides have any open cell in the near face column? If only
-        // one does, the side is forced and costs no search; most decisions
-        // are of this kind. Only a real two sided case runs C_R and C_L.
-        bool open_r = false, open_l = false;
-        for (int j = 0; j < G.ny; ++j) {
-          const size_t k = static_cast<size_t>(j) * G.nx + col;
-          const int c = static_cast<int>(G.data[k]);
-          if (c >= blocked_from_ || c < 0 || shut[k]) { continue; }
-          const double yc = G.oy + (j + 0.5) * G.res;
-          if (yc < t->y) { open_r = true; } else if (yc > t->y) { open_l = true; }
-        }
-        if (!open_r && !open_l) { continue; }   // nothing passes it: the final search says so
+        // Behind the start, or at or beyond the frontier: nothing to pass.
+        if (col <= G.si || col >= G.goal_col) { continue; }
 
         const auto it = committed_.find(t->id);
         char side;
-        if (open_r && !open_l) {
+        std::vector<char> shut_r = shut, shut_l = shut;
+        close_side(G, col, t->y, 'R', shut_r);
+        close_side(G, col, t->y, 'L', shut_l);
+        const int reach_r = reach(G, shut_r), reach_l = reach(G, shut_l);
+        const bool fr = reach_r > col, fl = reach_l > col;   // gets past the near face
+        if (!fr && !fl) { continue; }     // nothing passes it: the final search says so
+        double cr = 0.0, cl = 0.0;
+        if (fr && fl) {
+          const int common = std::min(reach_r, reach_l);
+          cr = search(G, shut_r, nullptr, common);
+          cl = search(G, shut_l, nullptr, common);
+        }
+        if (fr && !fl) {
           side = 'R';
           ++forced_;
-        } else if (open_l && !open_r) {
+        } else if (fl && !fr) {
           side = 'L';
           ++forced_;
         } else {
-          std::vector<char> shut_r = shut, shut_l = shut;
-          close_side(G, col, t->y, 'R', shut_r);
-          close_side(G, col, t->y, 'L', shut_l);
-          const double cr = search(G, shut_r, nullptr);
-          const double cl = search(G, shut_l, nullptr);
-          const bool fr = std::isfinite(cr), fl = std::isfinite(cl);
-          if (!fr && !fl) { continue; }
-          if (fr && !fl) { side = 'R'; }
-          else if (fl && !fr) { side = 'L'; }
-          else {
-            const double m = (cl - cr) / std::min(cl, cr);
-            if (it == committed_.end()) {
-              side = (m < -side_bias_) ? 'L' : 'R';
-            } else if (it->second == 'R') {
-              side = (m < -side_switch_) ? 'L' : 'R';
-            } else {
-              side = (m > side_switch_) ? 'R' : 'L';
-            }
+          const double m = (cl - cr) / std::min(cl, cr);
+          if (it == committed_.end()) {
+            side = (m < -side_bias_) ? 'L' : 'R';
+          } else if (it->second == 'R') {
+            side = (m < -side_switch_) ? 'L' : 'R';
+          } else {
+            side = (m > side_switch_) ? 'R' : 'L';
           }
           ++searched_;
         }
@@ -327,13 +414,22 @@ private:
       }
     }
 
+    // The frontier under the sides taken, and the best path to it.
+    const int goal = reach(G, shut);
+    frontier_m_.push_back((goal - G.si) * G.res);
     std::vector<int> chain;
-    const double best = search(G, shut, &chain);
+    const double best = (goal > G.si) ? search(G, shut, &chain, goal)
+                                      : std::numeric_limits<double>::infinity();
 
     nav_msgs::msg::Path path;
     path.header.stamp = grid->header.stamp;
     path.header.frame_id = grid->header.frame_id;
+    double length = 0.0;
     if (std::isfinite(best)) {
+      for (size_t q = 1; q < chain.size(); ++q) {
+        const bool straight = (chain[q] / G.nx) == (chain[q - 1] / G.nx);
+        length += straight ? G.res : G.res * std::sqrt(2.0);
+      }
       for (const int k : chain) {
         geometry_msgs::msg::PoseStamped p;
         p.header = path.header;
@@ -347,6 +443,12 @@ private:
     }
     pub_->publish(path);
 
+    geometry_msgs::msg::TwistStamped speed;
+    speed.header = path.header;
+    speed.twist.linear.x = path.poses.empty() ? 0.0 : allowed_speed(length);
+    speed_pub_->publish(speed);
+    speeds_.push_back(speed.twist.linear.x);
+
     const double ms = std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - t0).count();
     plan_ms_.push_back(ms);
@@ -359,6 +461,13 @@ private:
       RCLCPP_INFO(get_logger(),
         "plan time over %zu grids: median %.3f ms, p99 %.3f ms, max %.3f ms; no path on %zu",
         s.size(), at(0.5), at(0.99), s.back(), no_path_);
+      std::vector<double> fr = frontier_m_, sp = speeds_;
+      std::sort(fr.begin(), fr.end());
+      std::sort(sp.begin(), sp.end());
+      RCLCPP_INFO(get_logger(),
+        "frontier ahead of base_link over %zu grids: min %.2f m, median %.2f m; "
+        "allowed speed min %.2f m/s, median %.2f m/s",
+        fr.size(), fr.front(), fr[fr.size() / 2], sp.front(), sp[sp.size() / 2]);
       RCLCPP_INFO(get_logger(),
         "side rule over %zu grids: decisions R %zu, L %zu (forced %zu, searched %zu); "
         "switches %zu; grids held for their tracks %zu; planned without tracks %zu",
@@ -367,16 +476,30 @@ private:
     }
   }
 
-  // Remaining columns times the cheapest possible step: never overestimates.
-  static double heuristic(int i, int nx, double res) { return (nx - 1 - i) * res; }
+  // Columns remaining to the frontier times the cheapest possible step: never
+  // overestimates.
+  static double heuristic(int i, int goal_col, double res) { return (goal_col - i) * res; }
+
+  // The largest v with v^2/(2 decel) + v reaction <= length - bumper - margin,
+  // at most v_max, never below 0.
+  double allowed_speed(double length) const
+  {
+    const double room = length - bumper_ - stop_margin_;
+    if (room <= 0.0) { return 0.0; }
+    const double v = decel_ * (-reaction_ + std::sqrt(reaction_ * reaction_ + 2.0 * room / decel_));
+    return std::min(v_max_, std::max(0.0, v));
+  }
 
   rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr pub_;
+  rclcpp::Publisher<geometry_msgs::msg::TwistStamped>::SharedPtr speed_pub_;
   rclcpp::Subscription<nav_msgs::msg::OccupancyGrid>::SharedPtr sub_;
   rclcpp::Subscription<corridor_msgs::msg::ObstacleTrackArray>::SharedPtr track_sub_;
   double centre_weight_ = 1.0;
   int64_t blocked_from_ = 99;
   double side_bias_ = 0.03;
   double side_switch_ = 0.10;
+  double bumper_ = 4.0, decel_ = 2.0, reaction_ = 0.1, stop_margin_ = 0.5, v_max_ = 2.0;
+  std::vector<double> frontier_m_, speeds_;
   std::deque<corridor_msgs::msg::ObstacleTrackArray::SharedPtr> tracks_;
   std::unordered_map<uint32_t, char> committed_;
   std::map<int64_t, nav_msgs::msg::OccupancyGrid::SharedPtr> held_;   // by stamp
